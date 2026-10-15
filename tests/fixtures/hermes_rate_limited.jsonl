@@ -1,0 +1,2 @@
+{"type": "system", "subtype": "init", "model": "space-bunny-free", "session_id": "20261010_210301_0b1f9c", "timestamp": 1791640000000}
+{"type": "result", "session_id": "20261010_210301_0b1f9c", "exit_code": 1, "text": "custom rate-limited every one of 3 attempts — it looks temporarily unavailable.", "tokens": {"input": 0, "output": 0, "total": 0, "cache_read": 0, "cache_write": 0}, "duration_ms": 36484, "error": "HTTP 429: [429]: FreeUsageLimitError", "timestamp": 1791640040000}

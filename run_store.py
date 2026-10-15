@@ -139,7 +139,7 @@ def get_run(run_id: str) -> dict | None:
 def all_run_ids() -> set[str]:
     """Every run id ever recorded.
 
-    A run id is ALSO the Claude Code session id: `run_executor._command`
+    A run id is ALSO the CLI agent session id: `run_executor._command`
     passes it as `--session-id`. That makes this the exact set of roster
     sessions JARVIS started himself, which is what lets the voice path tell
     its own one-shot runs apart from the user's real conversations.

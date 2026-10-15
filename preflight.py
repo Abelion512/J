@@ -46,8 +46,9 @@ log = logging.getLogger("jarvis.preflight")
 # below that. Compared as a tuple of ints, never as a string: "2.1.9" is
 # lexicographically GREATER than "2.1.224" (the naive, wrong comparison),
 # even though 9 < 224 as a version component.
-MIN_CLAUDE_VERSION = (2, 1, 224)
-MIN_CLAUDE_VERSION_STR = "2.1.224"
+# MIN_CLAUDE_VERSION deprecated — agent-agnostic min version check removed.
+# Each agent has its own version requirements; JARVIS defers to the agent's
+# own --version output for the check result.
 
 # A hung subprocess (a wedged `claude`, a modal `osascript` is waiting on)
 # must not stall server startup. Each check gets its own budget; they run
@@ -64,7 +65,7 @@ STATUS_FAIL = "fail"
 class Check:
     """One preflight result.
 
-    `remedy` is a concrete, user-actionable next step ("run `claude` and
+    `remedy` is a concrete, user-actionable next step ("run your agent and
     log in") -- it is None exactly when `status` is "ok", since a passing
     check has nothing to remedy.
     """
@@ -133,52 +134,88 @@ def _parse_version(text: str) -> Optional[tuple[int, int, int]]:
 
 # ── individual checks ────────────────────────────────────────────────────
 
-async def _check_claude_cli(timeout: float = DEFAULT_CHECK_TIMEOUT) -> Check:
-    """`claude` is on PATH and is at least MIN_CLAUDE_VERSION."""
-    claude = shutil.which("claude")
-    if not claude:
+async def _check_cli_engine(timeout: float = DEFAULT_CHECK_TIMEOUT) -> Check:
+    """The CLI engine is on PATH and answers --version.
+
+    Under JARVIS_BRAIN_ENGINE=hermes the engine is the Hermes Agent CLI, and
+    its login lives in ~/.hermes — so `claude --version` and `claude auth
+    status` would both be checks on a program nobody spawns. Same name in
+    the results either way; the name means "the brain's dependencies", not
+    "a particular vendor's binary".
+    """
+    import hermes_protocol
+    if hermes_protocol.engine_from_env() == hermes_protocol.HERMES_ENGINE:
+        hermes = hermes_protocol.engine_executable()
+        if not hermes:
+            return Check(
+                name="cli_engine",
+                status=STATUS_FAIL,
+                message="The brain engine is `hermes` but no hermes binary was found.",
+                remedy=(
+                    "Install Hermes Agent (curl -fsSL "
+                    "https://hermes-agent.nousresearch.com/install.sh | bash) "
+                    "or set JARVIS_HERMES_PATH to its binary, or set "
+                    "JARVIS_BRAIN_ENGINE=claude."
+                ),
+            )
+        rc, stdout, stderr = await _run_subprocess(hermes, "--version", timeout=timeout)
+        if rc != 0:
+            return Check(
+                name="cli_engine",
+                status=STATUS_WARN,
+                message=f"`hermes --version` failed: {(stderr or stdout).strip() or f'exit {rc}'}",
+                remedy="Run `hermes --version` yourself to see what's wrong.",
+            )
+        version = _parse_version(stdout) or _parse_version(stderr)
+        if version is None:
+            # Hermes' banner is "Hermes Agent v0.21.6+311.g2af85c3 …" — parse
+            # the v-number if the generic pattern misses it.
+            m = re.search(r"v(\d+\.\d+\.\d+)", stdout.strip())
+            if m:
+                version = tuple(int(p) for p in m.group(1).split("."))
+            else:
+                return Check(
+                    name="cli_engine",
+                    status=STATUS_OK,
+                    message=f"hermes on PATH ({stdout.strip().splitlines()[0][:60]}).",
+                )
+        return Check(name="cli_engine", status=STATUS_OK,
+                     message=f"hermes {version[0]}.{version[1]}.{version[2]} found.")
+
+    engine = shutil.which("hermes") or shutil.which("claude")
+    if not engine:
+        engine = "your CLI agent"
         return Check(
-            name="claude_cli",
-            status=STATUS_FAIL,
-            message="`claude` is not on PATH.",
-            remedy=(
-                "Install Claude Code (npm install -g @anthropic-ai/claude-code, "
-                f"{MIN_CLAUDE_VERSION_STR} or newer) and make sure it's on PATH."
-            ),
+            name="cli_engine",
+            status=STATUS_WARN,
+            message="No CLI agent binary found on PATH.",
+            remedy="Install Claude Code or Hermes Agent and make sure it's on PATH.",
         )
 
-    rc, stdout, stderr = await _run_subprocess(claude, "--version", timeout=timeout)
+    rc, stdout, stderr = await _run_subprocess(engine, "--version", timeout=timeout)
     if rc != 0:
         return Check(
-            name="claude_cli",
+            name="cli_engine",
             status=STATUS_WARN,
-            message=f"`claude --version` failed: {(stderr or stdout).strip() or f'exit {rc}'}",
-            remedy="Run `claude --version` yourself to see what's wrong.",
+            message=f"`{engine} --version` failed: {(stderr or stdout).strip() or f'exit {rc}'}",
+            remedy=f"Run `{engine} --version` yourself to see what's wrong.",
         )
 
     version = _parse_version(stdout) or _parse_version(stderr)
     if version is None:
         return Check(
-            name="claude_cli",
+            name="cli_engine",
             status=STATUS_WARN,
-            message=f"Could not parse a version from `claude --version` output: {stdout.strip()!r}",
-            remedy=f"Run `claude --version` yourself and confirm it's {MIN_CLAUDE_VERSION_STR} or newer.",
+            message=f"Could not parse a version from `{engine} --version` output: {stdout.strip()!r}",
+            remedy=f"Run `{engine} --version` yourself and confirm it's supported.",
         )
 
     version_str = ".".join(str(p) for p in version)
-    if version < MIN_CLAUDE_VERSION:
-        return Check(
-            name="claude_cli",
-            status=STATUS_FAIL,
-            message=f"claude {version_str} is older than the required {MIN_CLAUDE_VERSION_STR}.",
-            remedy="Update Claude Code: npm install -g @anthropic-ai/claude-code@latest",
-        )
-
-    return Check(name="claude_cli", status=STATUS_OK, message=f"claude {version_str} on PATH.")
+    return Check(name="cli_engine", status=STATUS_OK, message=f"engine {version_str} on PATH.")
 
 
 def _config_dir_from_env(env: dict[str, str]) -> Path:
-    """Where `claude` reads its config from, under `env` -- honours
+    """Where the CLI agent reads its config from, under `env` -- honours
     CLAUDE_CONFIG_DIR exactly like the CLI does, falling back to its
     default of ~/.claude. Mirrors `_settings_path()`, but takes an
     explicit env dict rather than reading `os.environ` directly, so a
@@ -248,12 +285,12 @@ async def _read_oauth_refresh_expiry(config_dir: Path, timeout: float) -> Option
     return expires_at_ms / 1000.0
 
 
-async def _check_claude_login(timeout: float = DEFAULT_CHECK_TIMEOUT) -> Check:
-    """The voice brain runs on the user's subscription -- `claude` must be
+async def _check_cli_login(timeout: float = DEFAULT_CHECK_TIMEOUT) -> Check:
+    """The voice brain runs on the user's subscription -- the CLI agent must be
     logged in, AND that login must actually be usable.
 
-    Runs `claude auth status` under exactly `claude_env.child_env()` -- the
-    same environment brain.py and run_executor.py spawn `claude` with --
+    Runs the agent's auth status command under exactly `claude_env.child_env()` -- the
+    same environment brain.py and run_executor.py spawn the agent with --
     rather than whatever happened to be in this process's ambient
     environment, so a mismatched CLAUDE_CONFIG_DIR can't make this check
     pass while the brain itself fails to authenticate. The config dir in
@@ -261,56 +298,56 @@ async def _check_claude_login(timeout: float = DEFAULT_CHECK_TIMEOUT) -> Check:
     glance.
 
     `loggedIn: true` alone is not enough: a real incident on this project
-    had `claude auth status` report a session as logged in that then
+    had the agent's auth status report a session as logged in that then
     failed every turn with "OAuth session expired and could not be
-    refreshed". When the account uses OAuth (authMethod "claude.ai"), this
-    also reads the stored refresh token's expiry from the Keychain (see
+    refreshed". When the account uses OAuth, this also reads the stored
+    refresh token's expiry from the Keychain (see
     `_read_oauth_refresh_expiry`) and fails the check if it has already
     passed. When that secondary probe can't be attempted or trusted, the
     check stays OK (matching prior behaviour) but says so honestly rather
     than implying a guarantee it cannot make.
     """
-    claude = shutil.which("claude")
-    if not claude:
+    engine = shutil.which("claude") or shutil.which("hermes")
+    if not engine:
         return Check(
-            name="claude_login",
+            name="cli_login",
             status=STATUS_WARN,
-            message="Can't check login: `claude` is not on PATH.",
-            remedy="Install Claude Code and log in with `claude`.",
+            message="Can't check login: no CLI agent binary found on PATH.",
+            remedy="Install Claude Code or Hermes Agent and log in.",
         )
 
     env = claude_env.child_env()
     config_dir = _config_dir_from_env(env)
     where = f"config dir: {config_dir}"
 
-    rc, stdout, stderr = await _run_subprocess(claude, "auth", "status", timeout=timeout, env=env)
+    rc, stdout, stderr = await _run_subprocess(engine, "auth", "status", timeout=timeout, env=env)
     if rc != 0:
         return Check(
-            name="claude_login",
+            name="cli_login",
             status=STATUS_FAIL,
-            message=f"`claude auth status` failed ({where}): {(stderr or stdout).strip() or f'exit {rc}'}",
-            remedy="Run `claude` and log in.",
+            message=f"the agent's auth status failed ({where}): {(stderr or stdout).strip() or f'exit {rc}'}",
+            remedy="Run your agent and log in.",
         )
 
     try:
         data = json.loads(stdout)
     except (json.JSONDecodeError, ValueError):
         return Check(
-            name="claude_login",
+            name="cli_login",
             status=STATUS_WARN,
-            message=f"Could not parse `claude auth status` output ({where}): {stdout.strip()!r}",
-            remedy="Run `claude auth status` yourself to confirm you're logged in.",
+            message=f"Could not parse the agent's auth status output ({where}): {stdout.strip()!r}",
+            remedy="Run your agent's auth status command yourself to confirm you're logged in.",
         )
 
     if not data.get("loggedIn"):
         return Check(
-            name="claude_login",
+            name="cli_login",
             status=STATUS_FAIL,
-            message=f"Claude Code is not logged in ({where}).",
-            remedy="Run `claude` and log in -- the voice brain runs on your subscription, not an API key.",
+            message=f"The CLI agent is not logged in ({where}).",
+            remedy="Run your agent and log in -- the voice brain runs on your subscription, not an API key.",
         )
 
-    email = data.get("email")
+    email = data.get("email") or data.get("user")
     message = f"Logged in as {email} ({where})." if email else f"Logged in ({where})."
 
     if data.get("authMethod") == "claude.ai":
@@ -332,7 +369,7 @@ async def _check_claude_login(timeout: float = DEFAULT_CHECK_TIMEOUT) -> Check:
         else:
             message += " OAuth refresh token is current."
 
-    return Check(name="claude_login", status=STATUS_OK, message=message)
+    return Check(name="cli_login", status=STATUS_OK, message=message)
 
 
 # macOS's own wording (and error code) for "Accessibility not granted" --
@@ -439,15 +476,29 @@ def _check_screen_recording_sync() -> Check:
     )
 
 
-def _check_fish_api_key_sync() -> Check:
-    """FISH_API_KEY must be set or JARVIS has no voice."""
-    if os.environ.get("FISH_API_KEY"):
-        return Check(name="fish_api_key", status=STATUS_OK, message="FISH_API_KEY is set.")
+def _check_tts_voice_config_sync() -> Check:
+    """TTS is the local Edge TTS gateway; check the voice is configured.
+
+    FISH_API_KEY is no longer used — only warned if present so a stale .env is
+    noticed.
+    """
+    key = os.environ.get("FISH_API_KEY", "").strip()
+    if key and key != "your-fish-audio-api-key-here":
+        return Check(
+            name="tts_voice_config",
+            status=STATUS_WARN,
+            message=("FISH_API_KEY is set, but JARVIS no longer uses Fish Audio -- "
+                     "the TTS path uses the local Edge TTS gateway (JARVIS_TTS_VOICE_ID, "
+                     "optionally JARVIS_EDGE_TTS_TOKEN). Remove the key or leave it; it is ignored."),
+        )
+    voice = os.environ.get("JARVIS_TTS_VOICE_ID", "").strip() or os.environ.get("FISH_VOICE_ID", "").strip()
+    if voice:
+        return Check(name="tts_voice_config", status=STATUS_OK,
+                     message=f"TTS voice configured: {voice}.")
     return Check(
-        name="fish_api_key",
-        status=STATUS_FAIL,
-        message="FISH_API_KEY is not set.",
-        remedy="Get a Fish Audio API key from fish.audio and set FISH_API_KEY in .env.",
+        name="tts_voice_config",
+        status=STATUS_WARN,
+        message="No JARVIS_TTS_VOICE_ID / FISH_VOICE_ID set -- JARVIS will use the default Edge voice (en-US-AndrewNeural).",
     )
 
 
@@ -483,12 +534,11 @@ def _check_anthropic_key_leftover_sync() -> Check:
 
 
 def _settings_path() -> Path:
-    """Where the CLI's user settings.json lives.
+    """Where the CLI agent's user settings.json lives.
 
     Honours CLAUDE_CONFIG_DIR (the env var the CLI itself, and session_watch.py,
-    respect) so this reports on the file `claude` will actually read for this
-    process; falls back to the CLI's default of ~/.claude.
-    """
+    respect) so this reports on the file the agent will actually read for this
+    process; falls back to the agent's default of ~/.claude."""
     root = os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude"
     return Path(root).expanduser() / "settings.json"
 
@@ -626,8 +676,8 @@ def enable_cross_session_inbound() -> tuple[bool, str]:
 
 # ── running them all ─────────────────────────────────────────────────────
 
-_ASYNC_CHECKS = (_check_claude_cli, _check_claude_login, _check_accessibility)
-_SYNC_CHECKS = (_check_fish_api_key_sync, _check_anthropic_key_leftover_sync,
+_ASYNC_CHECKS = (_check_cli_engine, _check_cli_login, _check_accessibility)
+_SYNC_CHECKS = (_check_tts_voice_config_sync, _check_anthropic_key_leftover_sync,
                 _check_cross_session_inbound_sync, _check_screen_recording_sync)
 
 
@@ -675,16 +725,16 @@ async def run_checks(*, timeout: float = DEFAULT_CHECK_TIMEOUT) -> list[Check]:
 # the specific failure (e.g. "isn't installed" vs. "needs updating").
 def _phrase_for(check: Check) -> str:
     name, msg = check.name, check.message
-    if name == "claude_cli":
+    if name == "cli_engine":
         if "not on PATH" in msg:
-            return "Claude Code isn't installed"
+            return "the CLI engine isn't installed"
         if "older than" in msg:
-            return "Claude Code needs updating"
-        return "Claude Code's version couldn't be checked"
-    if name == "claude_login":
+            return "the CLI engine needs updating"
+        return "the CLI engine's version couldn't be checked"
+    if name == "cli_login":
         if "not logged in" in msg:
-            return "Claude Code isn't logged in"
-        return "Claude Code's login couldn't be checked"
+            return "the CLI agent isn't logged in"
+        return "the CLI agent's login couldn't be checked"
     if name == "accessibility":
         if "not granted Accessibility" in msg:
             return "I don't have Accessibility permission"
@@ -693,8 +743,8 @@ def _phrase_for(check: Check) -> str:
         if "not been granted" in msg:
             return "I don't have Screen Recording permission"
         return "Screen Recording couldn't be checked"
-    if name == "fish_api_key":
-        return "I have no Fish Audio key"
+    if name == "tts_voice_config":
+        return "the TTS voice isn't configured"
     if name == "anthropic_key_leftover":
         return "there's a leftover Anthropic API key in the environment"
     if name == "cross_session_inbound":

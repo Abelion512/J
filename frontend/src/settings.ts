@@ -10,12 +10,15 @@
 // ---------------------------------------------------------------------------
 
 interface StatusResponse {
-  claude_code_installed: boolean;
+  engine_installed: boolean;
   server_port: number;
   uptime_seconds: number;
   env_keys_set: {
     fish_audio: boolean;
     fish_voice_id: boolean;
+    tts_provider: string;
+    tts_voice_id: boolean;
+    edge_tts_token_set: boolean;
     user_name: string;
   };
 }
@@ -79,8 +82,8 @@ function buildPanelHTML(): string {
             <label>Fish Audio API Key</label>
             <div class="settings-input-row">
               <input type="password" id="input-fish-key" placeholder="Fish Audio key..." />
-              <button class="settings-btn" id="btn-test-fish">Test</button>
               <span class="status-dot" id="status-fish"></span>
+              <span class="status-dot" id="status-edge"></span>
             </div>
           </div>
 
@@ -89,6 +92,14 @@ function buildPanelHTML(): string {
             <div class="settings-input-row">
               <input type="text" id="input-fish-voice-id" placeholder="612b878b113047d9a770c069c8b4fdfe" />
               <button class="settings-btn" id="btn-save-voice-id">Save</button>
+            </div>
+          </div>
+
+          <div class="settings-field">
+            <label>Edge TTS Gateway Token</label>
+            <div class="settings-input-row">
+              <input type="password" id="input-edge-token" placeholder="JARVIS_EDGE_TTS_TOKEN..." />
+              <button class="settings-btn" id="btn-save-edge-token">Save</button>
             </div>
           </div>
 
@@ -104,7 +115,7 @@ function buildPanelHTML(): string {
         <section class="settings-section" id="section-status">
           <h3>Connection Status</h3>
           <div class="status-grid">
-            <div class="status-row"><span class="status-dot" id="status-claude-cli"></span><span>Claude Code CLI</span></div>
+            <div class="status-row"><span class="status-dot" id="status-engine"></span><span>Brain CLI</span></div>
             <div class="status-row"><span class="status-dot" id="status-server"></span><span>Server</span><span class="status-detail" id="status-server-detail"></span></div>
           </div>
         </section>
@@ -182,7 +193,6 @@ async function loadStatus() {
   try {
     const status = await apiGet<StatusResponse>("/api/settings/status");
 
-    setDotStatus("status-claude-cli", status.claude_code_installed ? "green" : "red");
     setDotStatus("status-server", "green");
 
     const serverDetail = document.getElementById("status-server-detail");
@@ -190,6 +200,7 @@ async function loadStatus() {
 
     // API key status dots
     setDotStatus("status-fish", status.env_keys_set.fish_audio ? "green" : "red");
+    setDotStatus("status-edge", status.env_keys_set.edge_tts_token_set ? "green" : "red");
 
     // System info
     const portEl = document.getElementById("sysinfo-port");
@@ -200,13 +211,14 @@ async function loadStatus() {
     return status;
   } catch (e) {
     console.error("[settings] failed to load status:", e);
-    // EVERY dot, not just the server's. The CLI and Fish dots are drawn from
+    // EVERY dot, not just the server's. The engine, Fish and Edge dots are drawn from
     // fields of the answer that never arrived, so leaving them green states
     // as fact something this call failed to find out. "off" is the absence
     // of a reading, which is what we have.
     setDotStatus("status-server", "red");
-    setDotStatus("status-claude-cli", "off");
+    setDotStatus("status-engine", "off");
     setDotStatus("status-fish", "off");
+    setDotStatus("status-edge", "off");
     const serverDetail = document.getElementById("status-server-detail");
     if (serverDetail) serverDetail.textContent = "no answer from the server";
     for (const id of ["sysinfo-port", "sysinfo-uptime"]) {
@@ -237,10 +249,20 @@ function wireEvents() {
   // Save keys
   document.getElementById("btn-save-keys")?.addEventListener("click", async () => {
     const fishKey = (document.getElementById("input-fish-key") as HTMLInputElement).value.trim();
+    const voiceId = (document.getElementById("input-fish-voice-id") as HTMLInputElement).value.trim();
+    const edgeToken = (document.getElementById("input-edge-token") as HTMLInputElement).value.trim();
 
     let savedAny = false;
     if (fishKey) {
       await apiPost("/api/settings/keys", { key_name: "FISH_API_KEY", key_value: fishKey });
+      savedAny = true;
+    }
+    if (voiceId) {
+      await apiPost("/api/settings/keys", { key_name: "FISH_VOICE_ID", key_value: voiceId });
+      savedAny = true;
+    }
+    if (edgeToken) {
+      await apiPost("/api/settings/keys", { key_name: "JARVIS_EDGE_TTS_TOKEN", key_value: edgeToken });
       savedAny = true;
     }
     await loadStatus();
@@ -257,15 +279,11 @@ function wireEvents() {
     }
   });
 
-  // Test Fish
-  document.getElementById("btn-test-fish")?.addEventListener("click", async () => {
-    setDotStatus("status-fish", "yellow");
-    const key = (document.getElementById("input-fish-key") as HTMLInputElement).value.trim();
-    try {
-      const result = await apiPost<{ valid: boolean; error?: string }>("/api/settings/test-fish", { key_value: key || undefined });
-      setDotStatus("status-fish", result.valid ? "green" : "red");
-    } catch {
-      setDotStatus("status-fish", "red");
+  // Save edge token
+  document.getElementById("btn-save-edge-token")?.addEventListener("click", async () => {
+    const edgeToken = (document.getElementById("input-edge-token") as HTMLInputElement).value.trim();
+    if (edgeToken) {
+      await apiPost("/api/settings/keys", { key_name: "JARVIS_EDGE_TTS_TOKEN", key_value: edgeToken });
     }
   });
 

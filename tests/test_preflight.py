@@ -383,17 +383,22 @@ def test_the_startup_check_never_takes_a_picture(monkeypatch):
 
 # --- FISH_API_KEY -------------------------------------------------------------
 
-def test_fish_api_key_present(monkeypatch):
+def test_tts_voice_present(monkeypatch):
     monkeypatch.setenv("FISH_API_KEY", "sk-fish-abc123")
-    check = preflight._check_fish_api_key_sync()
+    monkeypatch.setenv("JARVIS_TTS_VOICE_ID", "zh-CN-XiaoxiaoNeural")
+    check = preflight._check_tts_voice_config_sync()
+    assert check.status == STATUS_WARN  # leftover FISH key warns
+    monkeypatch.delenv("FISH_API_KEY", raising=False)
+    check = preflight._check_tts_voice_config_sync()
     assert check.status == STATUS_OK
 
 
-def test_fish_api_key_absent(monkeypatch):
+def test_tts_voice_absent_still_ok_with_default(monkeypatch):
     monkeypatch.delenv("FISH_API_KEY", raising=False)
-    check = preflight._check_fish_api_key_sync()
-    assert check.status == STATUS_FAIL
-    assert check.remedy
+    monkeypatch.delenv("JARVIS_TTS_VOICE_ID", raising=False)
+    monkeypatch.delenv("FISH_VOICE_ID", raising=False)
+    check = preflight._check_tts_voice_config_sync()
+    assert check.status == STATUS_WARN  # only a soft warn about the default voice
 
 
 # --- leftover ANTHROPIC_* ------------------------------------------------------
@@ -522,8 +527,7 @@ async def test_run_checks_runs_all_registered_checks(monkeypatch):
     results = await preflight.run_checks(timeout=1.0)
     names = {c.name for c in results}
     assert names == {
-        "claude_cli", "claude_login", "accessibility", "screen_recording",
-        "fish_api_key", "anthropic_key_leftover", "cross_session_inbound",
+        "claude_cli", "claude_login", "accessibility", "screen_recording",            "tts_voice_config", "anthropic_key_leftover", "cross_session_inbound",
     }
 
 
@@ -565,13 +569,10 @@ def test_spoken_summary_says_screen_recording_in_words_a_person_would_use():
 
 def test_spoken_summary_names_two_failures_and_matches_the_example():
     checks = [
-        Check(name="claude_login", status=STATUS_FAIL, message="Claude Code is not logged in."),
-        Check(name="fish_api_key", status=STATUS_FAIL, message="FISH_API_KEY is not set."),
+        Check(name="claude_login", status=STATUS_FAIL, message="Claude Code is not logged in."),            Check(name="tts_voice_config", status=STATUS_WARN, message="No JARVIS_TTS_VOICE_ID set."),
     ]
     summary = preflight.spoken_summary(checks)
-    assert summary == (
-        "Two things need attention, sir: Claude Code isn't logged in, "
-        "and I have no Fish Audio key."
+    assert summary == (            "Two things need attention, sir: Claude Code isn't logged in, and the TTS voice isn't configured."
     )
 
 

@@ -1,11 +1,10 @@
-"""Pure parsing of `claude -p --output-format stream-json` output.
+"""Pure parsing of stream-json output from CLI agents (Claude Code, Hermes).
 
 No I/O. Everything here is driven by recorded fixtures in tests, which is
 what lets the executor be tested without spawning a process.
 
-The CLI's event vocabulary is not a stable contract, so unrecognized
-events are preserved verbatim rather than interpreted.
-"""
+The agent's event vocabulary is not a stable contract, so unrecognized
+events are preserved verbatim rather than interpreted."""
 
 import json
 
@@ -220,7 +219,7 @@ def assess_outcome(events: list[dict], result_text: str = "") -> str:
 # --- capping what goes into run_events.payload ----------------------------
 #
 # The executor stored every stream-json line verbatim, and
-# claude_env.STREAM_LINE_LIMIT is 64 MiB — so a single line could be several
+# the agent's STREAM_LINE_LIMIT is 64 MiB — so a single line could be several
 # MiB, permanently, in jarvis.db, and a chatty build emits thousands of
 # events.
 #

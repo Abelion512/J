@@ -1,16 +1,19 @@
 # JARVIS
 
-**Just A Rather Very Intelligent System — a voice for Claude Code.**
+**Just A Rather Very Intelligent System — personal AI assistant for agent contributors.**
 
-JARVIS is a British butler who sits on top of the Claude Code you already pay
-for. You talk to him. He brainstorms a project with you out loud, one question
-at a time; when you have settled on something he writes the design down as a
-file in your project; then he starts a real Claude Code session on it and
-drives it through plan → review → execute. While it runs he watches every
-Claude Code session on your machine, and when one of them is stuck waiting on
-a human he tells you which one, out loud, without you having to look.
+JARVIS is a personal voice assistant designed for individual use, powered by
+Hermes Agent (default) or Claude Code. He sits on your machine, listens through
+Chrome's microphone, and speaks back through Edge TTS via 9router's local
+gateway. He brainstorms with you out loud, one question at a time; when you
+settle on something, he writes the design down as a file; then he starts a CLI
+agent session and drives it through plan → review → execute.
 
 > "Will do, sir."
+
+**This is a personal project, not a product.** JARVIS is built for one person
+at a time — you. He runs on your machine, uses your subscription, accesses
+your files. He is not a service you deploy for others.
 
 ![Six seconds of the JARVIS orb while he is speaking, looping. Two thousand
 particles hold the shape of a hollow blue sphere, wired together by faint lines
@@ -30,10 +33,10 @@ voice — but every pixel is that file running. Regenerate with
 on Runs: a red "Needs Attention" panel over a failed run and a timed-out one,
 then Active and History, every row carrying the project, the prompt, a status
 pill, elapsed time and tokens. A run opens to show its prompt, cost, model and
-live transcript. The Sessions tab shows every Claude Code conversation on the
+live transcript. The Sessions tab shows every CLI agent conversation on the
 machine grouped by project; clicking a blocked one swaps the right-hand column
 from a tally into a red band reading "waiting on you for 51m — permission
-prompt", with the question the CLI actually asked quoted underneath. Specs
+prompt", with the question the agent actually asked quoted underneath. Specs
 shows a design document with big numbered sections you answer by voice.
 Projects drills into one project's conversations, runs and build progress.
 Usage ends on the subscription's two gauges — a five-hour window at 62 per
@@ -47,10 +50,11 @@ invented.*
 
 ## What it costs
 
-**No AI API usage, and none is possible.** JARVIS's brain is a Claude Code
-process running on *your* Claude subscription — the same login you use in the
-terminal. There is no Anthropic API key anywhere on the voice path, and there
-is no way to accidentally put one there:
+**No AI API usage, and none is possible.** JARVIS's brain is a CLI process —
+`claude` (Claude Code) by default, or `hermes` when `JARVIS_BRAIN_ENGINE=hermes` —
+running on *your* subscription, never on an API key. There is no Anthropic API
+key anywhere on the voice path, and there is no way to accidentally put one
+there:
 
 ```python
 # claude_env.py
@@ -76,27 +80,30 @@ limit.](docs/images/dashboard-usage.png)
 *So the number that matters is not a dollar figure — it is how much of your
 subscription's two windows is gone. Fictional sample data.*
 
-**The one thing you pay for is [Fish Audio](https://fish.audio/)**, which
-gives JARVIS his voice. Be aware there is no fallback: `tts.py` returns
-nothing without `FISH_API_KEY`, so JARVIS goes silent and his replies appear
+**The one thing you need is [9router](https://9router.com/)** running locally
+(`npm install -g 9router`), configured with an Edge TTS provider. JARVIS's voice
+goes through 9router's local gateway at `localhost:20128` — no cloud API key,
+no per-character billing. Three languages are built in (English, Indonesian,
+Chinese), auto-detected from what you say. Without 9router running, JARVIS goes
+silent — there is no fallback voice.
 as text in the browser instead. If you would rather use a different TTS, that
 is a small, well-isolated file to replace — see *Make it yours* below.
 
 ## What he does
+
+JARVIS is designed as a **personal contributor agent** — an AI that works for
+you, on your machine, using your credentials. He is not a multi-user service.
 
 - **Brainstorms out loud.** The conversation is the design phase. He asks one
   question at a time, offers two or three approaches, and does not start
   anything until you have agreed on one.
 - **Writes the design down.** What you agreed goes on disk as
   `docs/superpowers/specs/YYYY-MM-DD-<topic>-design.md` *inside the project
-  being built* — before a single process is spawned. You can read it back by
-  numbered section and approve it by voice, or open it on the dashboard.
-- **Drives the build.** A build is a real `claude -p` session handed a brief
-  that tells it to write a phased plan, review that plan against the spec,
-  then execute it task by task under test-driven development, ticking the
-  plan's checkboxes as it goes. "How far has it got" is answered by reading
-  those checkboxes, not by guessing.
-- **Watches every Claude Code session on the machine** — not just his own. Ask
+  being built* — before a single process is spawned.
+- **Drives the build.** A build is a real CLI agent session (Hermes by default)
+  handed a brief that tells it to write a phased plan, review that plan against
+  the spec, then execute it task by task under test-driven development.
+- **Watches every CLI agent session on the machine** — not just his own. Ask
   "which of my sessions are waiting on me?" and he checks live. He can post a
   message into one, and answer a permission prompt for one running in
   Terminal.app by pressing a single key.
@@ -105,11 +112,16 @@ is a small, well-isolated file to replace — see *Make it yours* below.
   sentence at the next pause. If nobody has the browser tab open, it becomes a
   macOS notification instead.
 - **Remembers.** Long-term memory is a folder of plain Markdown files, one
-  fact per file, with an index the brain always sees. You can read and edit it
-  in any text editor.
-- **Records everything.** Every Claude Code process JARVIS starts is a *run*:
+  fact per file, with an index the brain always reads. You can read and edit
+  it in any text editor.
+- **Records everything.** Every CLI agent process JARVIS starts is a *run*:
   a row in SQLite with its prompt, project, status, token usage and the full
   event stream. Watch them live at `/dashboard`.
+
+**For agent contributors:** JARVIS exposes his capabilities as MCP tools, so
+other agents can steer his sessions, spawn runs, read his memory, and inspect
+his state — all through a stdio channel that forwards to `POST /internal/tool`.
+The allowlist in `brain.py` is the definitive list of what the brain can do.
 
 ![The Runs view of the JARVIS dashboard. A red "Needs Attention" panel holds a
 failed run and a timed-out one, with the failure's exit code and error printed
@@ -144,11 +156,15 @@ stuck is the CLI's own words, not a guess. Fictional sample data.*
   Web Speech API (`SpeechRecognition` / `webkitSpeechRecognition`, see
   `frontend/src/voice.ts`), which Firefox has never implemented. There is no
   server-side transcription to fall back on.
-- **Claude Code, installed and logged in.** `npm install -g
-  @anthropic-ai/claude-code` (2.1.224 or newer), then run `claude` once and
-  log in. This is what JARVIS runs on.
+- **A CLI agent, installed and logged in.** By default JARVIS runs Hermes Agent;
+  install with `curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash`
+  and configure with `hermes setup`. To use Claude Code instead, install with
+  `npm install -g @anthropic-ai/claude-code` (2.1.224 or newer), then run `claude`
+  once and log in, and set `JARVIS_BRAIN_ENGINE=claude` in `.env`.
 - **Python 3.11+** and **Node.js 18+**.
-- **A Fish Audio API key.** Required; there is no fallback voice.
+- **9router running locally.** `npm install -g 9router`, then configure an Edge TTS
+  provider in the 9router dashboard. This is JARVIS's voice engine. Without 9router
+  running, JARVIS goes silent — there is no fallback voice.
 
 ## Setup
 
@@ -168,9 +184,12 @@ cd frontend && npm install && cd ..
 one required key and three optional ones:
 
 ```env
-FISH_API_KEY=...            # required, no fallback
+JARVIS_BRAIN_ENGINE=claude   # or "hermes" — the brain engine
+JARVIS_TTS_PROVIDER=edge      # or leave empty for Fish Audio (legacy)
+JARVIS_TTS_VOICE_ID=edge-tts/en-US-AndrewNeural  # auto-detected if empty
+JARVIS_EDGE_TTS_TOKEN=        # 9router API token, if required
 # JARVIS_BRAIN_MODEL=sonnet # optional: the brain's model
-# FISH_VOICE_ID=...         # optional: a different voice
+
 # USER_NAME=Tony            # optional: what he calls you
 ```
 
@@ -199,8 +218,8 @@ audio, and speak. The dashboard is at `http://localhost:5173/dashboard.html`.
 
 > **Who can reach it.** `--host` defaults to `127.0.0.1` — this machine only.
 > Everything JARVIS serves acts with your full authority: `POST /api/runs`
-> spawns `claude --dangerously-skip-permissions`, `/api/sessions` reads every
-> Claude Code conversation you have. A strict `Origin` check stands in front
+> spawns a CLI agent process with skip-permissions, `/api/sessions` reads every
+> CLI agent session you have. A strict `Origin` check stands in front
 > of every WebSocket and every state-changing route, so a web page you happen
 > to be visiting cannot open `/ws/voice` and speak as you. There is nothing
 > to configure: the page is same-origin, so the browser sends an `Origin` no
@@ -273,11 +292,11 @@ Microphone → Chrome Web Speech API → WebSocket → FastAPI (server.py)
                                                       │
                                                       ▼
                                         the brain (brain.py) — ONE long-lived
-                                        `claude -p` process on your subscription
+                                        CLI agent process (Hermes by default) on your subscription
                                                       │
                     ┌─────────────────────────────────┼──────────────────────────────┐
                     ▼                                 ▼                              ▼
-        speech.py → Fish Audio → speaker    MCP tools (jarvis_mcp.py       session_watch.py
+        speech.py → 9router Edge TTS → speaker    MCP tools (jarvis_mcp.py       session_watch.py
                                              → POST /internal/tool)     (every Claude Code
                                                       │                  session on the machine)
                                                       ▼
@@ -287,13 +306,13 @@ Microphone → Chrome Web Speech API → WebSocket → FastAPI (server.py)
                                         /api/runs + /ws/runs → /dashboard
 ```
 
-The brain is **one persistent process**, not a request per turn. Your
-transcript is written to its stdin; its reply streams back and is split into
-sentences as it arrives, so the first words are already being spoken while the
-rest is still being written. It reaches JARVIS's own capabilities as MCP tools
-over a stdio channel that forwards to `POST /internal/tool`. The exact set
-is the allowlist at the top of `brain.py`, which is the list to read rather
-than a number to quote here.
+The brain is **one persistent process** (Hermes) atau **one process per turn**
+(Hermes Agent) — not a request per turn. Your transcript is written to its
+stdin; its reply streams back and is split into sentences as it arrives, so the
+first words are already being spoken while the rest is still being written. It
+reaches JARVIS's own capabilities as MCP tools over a stdio channel that
+forwards to `POST /internal/tool`. The exact set is the allowlist at the top
+of `brain.py`, which is the list to read rather than a number to quote here.
 
 What it does *not* get is a way to act on something it has just read off the
 web. A turn that used `WebSearch`, `WebFetch`, `read_page` or `look_at_page`
@@ -311,13 +330,31 @@ invariants hold throughout it:
    notification.** The WebSocket is a cache-invalidation hint, never a source
    of truth; the dashboard reconciles against `/api/runs`.
 
+### For agent contributors
+
+JARVIS is designed so other agents can work with him. The seams are:
+
+- **MCP tools** — `jarvis_mcp.py` exposes JARVIS's capabilities as MCP tools.
+  Other agents connect to JARVIS via stdio MCP and call tools like
+  `mcp__jarvis__spawn_run`, `mcp__jarvis__steer_session`,
+  `mcp__jarvis__read_file`, `mcp__jarvis__remember`, dan banyak lagi.
+- **Tool token** — `<data-dir>/jarvis/tool-token` adalah apa yang dipresentasikan
+  agent untuk diautentikasi ke JARVIS's `/internal/tool` endpoint.
+- **Connections** — `<data-dir>/jarvis/connections.json` mendeklarasikan MCP
+  server yang harus dijalankan JARVIS. Agent lain dapat membaca dan menulis
+  file ini untuk mengkonfigurasi JARVIS's tool surface.
+- **Memory** — `jarvis_memory.py` mengekspos long-term memory sebagai Markdown
+  files. Agent lain dapat membaca dan menulis JARVIS's memory secara langsung.
+- **Runs API** — `/api/runs` memberikan agent cara untuk memeriksa dan mengelola
+  runs. WebSocket `/ws/runs` men-stream run events secara real-time.
+
 | Layer | Technology |
 |-------|-----------|
 | Backend | FastAPI + Python (`server.py`) |
 | Frontend | Vite + TypeScript + Three.js (voice UI), vanilla TS (dashboard) |
 | Communication | WebSocket — JSON messages, base64 MP3 audio |
-| Brain | One long-lived `claude -p` process, Sonnet by default, on your subscription |
-| Voice | Fish Audio, one request per sentence |
+| Brain | One long-lived CLI agent process (Hermes by default), on your subscription |
+| Voice | 9router Edge TTS gateway (localhost:20128), auto-detected language |
 | System | AppleScript — Terminal, Chrome, notifications, screenshots |
 | Storage | SQLite for runs and usage; plain Markdown for memory |
 
@@ -330,12 +367,12 @@ invariants hold throughout it:
 | `claude_env.py` | The environment every spawned child gets, including the `ANTHROPIC_*` scrub |
 | `jarvis_mcp.py` | Stdio MCP server exposing JARVIS's tools to the brain |
 | `speech.py` | Sentence splitting, echo rejection, barge-in, and the queue of everything JARVIS says |
-| `tts.py` | Fish Audio synthesis — the whole voice, in one small file |
+| `tts.py` | Edge TTS synthesis via 9router gateway — the whole voice, in one small file |
 | `builds.py` | Spec, brief and plan: the pipeline behind a real multi-hour build |
 | `specs.py` | The review surface — reading a design back by numbered section, and approving it |
 | `run_store.py` | SQLite `runs` / `run_events`, and the six-value status enum |
 | `run_executor.py` | Spawns runs and drives each to a terminal state |
-| `stream_parser.py` | Pure parsing of Claude Code's stream-json output (no I/O) |
+| `stream_parser.py` | Pure parsing of stream-json output from CLI agents (no I/O) |
 | `session_watch.py` | Watches every Claude Code session on the machine |
 | `session_steer.py` | Posts a message into a running session's inbox socket |
 | `dialog.py` | Presses one key in the Terminal tab that owns a session |

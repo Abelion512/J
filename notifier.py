@@ -7,7 +7,7 @@ actions.py for the project's usual pattern of driving `osascript`; this
 module differs from it deliberately (see below) because the text here is
 attacker-influenced.
 
-Notification titles/messages surface a Claude Code session's title or its
+Notification titles/messages surface a CLI agent session's title or its
 last message -- text that originates in someone else's transcript, not
 text JARVIS wrote itself. actions.py's `applescript_escape()` handles this
 by escaping quotes/backslashes before interpolating into the script

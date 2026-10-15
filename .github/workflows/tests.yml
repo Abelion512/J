@@ -1,7 +1,7 @@
 # Run the suite on every push and pull request.
 #
 # macOS, not Ubuntu, on purpose: JARVIS is a macOS-only project, and while
-# every macOS-specific subprocess (osascript, screencapture, sips, claude) is
+# every macOS-specific subprocess (osascript, screencapture, sips) is
 # faked at the seam in tests, the environment the suite was written against
 # is a Mac. A green run here means what a green run on the author's machine
 # means. Ubuntu would be cheaper and would also be a second environment
@@ -11,7 +11,7 @@
 # which macOS ships as `python3`, dies at import), Node for the frontend
 # build that tests/test_dashboard_page.py drives, and Playwright's Chromium
 # for the same test plus read_page / look_at_page. It does NOT need a Fish
-# Audio key, a Claude login, or the network: `pytest.ini` deselects the nine
+# Audio key, an agent login, or the network: `pytest.ini` deselects the nine
 # browser-integration tests, and everything else runs offline.
 
 name: tests
@@ -37,7 +37,7 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: frontend/package-lock.json
+          cache-dependency-path: frontend/bun.lock
 
       - name: Python dependencies
         run: pip install -r requirements.txt
@@ -46,7 +46,7 @@ jobs:
         run: python -m playwright install chromium
 
       - name: Frontend dependencies
-        run: npm ci
+        run: bun install
         working-directory: frontend
 
       - name: Frontend typecheck

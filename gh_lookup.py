@@ -4,8 +4,8 @@ The user, out loud: "can you search that open SEO GitHub and read it yourself
 so you can see what the license says." Measured on that exact question:
 
     gh api /repos/{owner}/{repo}/license   0.5s   MIT, exact
-    WebFetch through a claude -p turn      9.2s   correct
-    WebSearch through a claude -p turn    15.9s   correct, with sources
+    WebFetch through a CLI agent turn      9.2s   correct
+    WebSearch through a CLI agent turn    15.9s   correct, with sources
 
 A large share of what he asks about is repositories, `gh` is installed and
 authenticated on this machine, and it answers authoritatively in half a

@@ -1,4 +1,4 @@
-"""Press one key in the terminal a Claude Code session is running in.
+"""Press one key in the terminal a CLI agent session is running in.
 
 This is the most dangerous module in the project: it sends a synthetic
 keystroke to a window on the user's machine. Aimed wrong, it types into

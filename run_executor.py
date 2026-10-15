@@ -12,6 +12,7 @@ exists to eliminate.
 """
 
 import asyncio
+import json
 import logging
 import math
 import os
@@ -21,6 +22,7 @@ import time
 from typing import Callable
 
 import claude_env
+import hermes_protocol
 import stream_parser
 
 log = logging.getLogger("jarvis.run_executor")
@@ -207,7 +209,18 @@ class RunExecutor:
                  idle_sec: float | None = None,
                  poll_sec: float = _READ_POLL_SEC):
         self._store = store
-        self._claude_path = claude_path or shutil.which("claude") or "claude"
+        # The engine: which CLI this executor spawns. `JARVIS_BRAIN_ENGINE=`
+        # hermes routes it through the Hermes run_command shape, exactly as
+        # the brain is routed — user's choice for BOTH together.
+        self._engine = hermes_protocol.engine_from_env()
+        if self._engine == hermes_protocol.HERMES_ENGINE:
+            if claude_path:
+                self._claude_path = claude_path       # test fixture: a stand-in argv0
+            else:
+                self._claude_path = (hermes_protocol.engine_executable()
+                                     or hermes_protocol.DEFAULT_HERMES_PATH)
+        else:
+            self._claude_path = claude_path or shutil.which("claude") or "claude"
         self._max_concurrent = max_concurrent
         self._grace_sec = grace_sec
         self._eof_grace_sec = eof_grace_sec
@@ -441,6 +454,18 @@ class RunExecutor:
 
     def _command(self, run_id: str, resume_from: str | None,
                 model: str | None = None) -> list[str]:
+        if self._engine == hermes_protocol.HERMES_ENGINE:
+            # The same one-shot shape as the brain's: prompt via stdin by the
+            # caller, JSONL on stdout, resumed forward by session id when the
+            # caller names one. The run_id has no --session-id equivalent:
+            # each Hermes turn names its OWN id, and the store records that
+            # (the run's identity in JARVIS is its run_id, whatever the child
+            # calls itself).
+            return hermes_protocol.run_command(
+                self._claude_path,
+                model=self._resolve_model(model),
+                resume_from=resume_from,
+                skip_permissions=_SKIP_PERMISSIONS)
         base = shlex.split(self._claude_path)
         cmd = base + ["-p", "--output-format", "stream-json", "--verbose",
                       "--session-id", run_id]
@@ -615,6 +640,12 @@ class RunExecutor:
             self._publish({"type": "run_started", "run": started})
 
             try:
+                # Both engines read the run's prompt off stdin, verbatim:
+                # claude wraps it in a stream-json user envelope only when
+                # --input-format says so, and this executor has never done
+                # that (claude -p reads a bare prompt from stdin by default).
+                # Hermes reads it via --query-file -. Same bytes either way;
+                # the flags in _command are the difference, not the stdin.
                 proc.stdin.write(prompt.encode())
                 await proc.stdin.drain()
                 proc.stdin.close()
@@ -863,6 +894,22 @@ class RunExecutor:
                 event = stream_parser.parse_line(line)
                 if event is None:
                     continue
+
+                if self._engine == hermes_protocol.HERMES_ENGINE:
+                    # Hermes speaks its own stream-json vocabulary; translate
+                    # into the claude-shaped events every reader below
+                    # already consumes (init metadata, assistant usage,
+                    # result metrics, tool names for assess_outcome). The
+                    # tool_result helos... `event_to_claude` leaves tool_use/
+                    # tool_result untouched, so `assess_outcome`'s tool-name
+                    # reading still keys off assistant turns alone.
+                    event = hermes_protocol.event_to_claude(event)
+                    line = json.dumps(event)
+                    # tool_result events carry `output` (Hermes) where
+                    # claude's tool_result user events carry `content`
+                    # blocks; nothing downstream reads tool_result payloads
+                    # here (the live feed renders kind + summary only), so
+                    # the translated kind is enough.
 
                 kind = stream_parser.event_kind(event)
                 # Capped, not stored verbatim: STREAM_LINE_LIMIT is 64 MiB

@@ -3,7 +3,7 @@ JARVIS Server — Voice AI + Development Orchestration
 
 Handles:
 1. WebSocket voice interface (browser audio <-> LLM <-> TTS)
-2. Claude Code task manager (spawn/manage claude -p subprocesses)
+2. CLI agent task manager (spawn/manage agent subprocesses)
 3. Project awareness (scan Desktop for git repos)
 4. REST API for task management
 """
@@ -95,11 +95,20 @@ log = logging.getLogger("jarvis")
 # Config
 # ---------------------------------------------------------------------------
 
+# Legacy Fish Audio keys — kept only so an old .env is not fatal.
+# JARVIS no longer uses Fish Audio; the TTS path goes through the local Edge TTS
+# gateway (see JARVIS_TTS_PROVIDER and JARVIS_TTS_VOICE_ID).
 FISH_API_KEY = os.getenv("FISH_API_KEY", "")
-FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "612b878b113047d9a770c069c8b4fdfe")  # JARVIS (MCU)
-FISH_API_URL = "https://api.fish.audio/v1/tts"
+FISH_VOICE_ID = os.getenv("FISH_VOICE_ID", "")  # no longer used; kept for migration
 USER_NAME = os.getenv("USER_NAME", "sir")
 _SKIP_PERMISSIONS = os.getenv("JARVIS_SKIP_PERMISSIONS", "true").lower() not in ("0", "false", "no")
+
+# TTS provider selection. "fish" is the default JARVIS voice; "edge" is the
+# local gateway that speaks named neural voices without a cloud key (see tts.py).
+_JARVIS_TTS_PROVIDER = os.getenv("JARVIS_TTS_PROVIDER", "").strip().lower()
+TTS_PROVIDER = "edge" if _JARVIS_TTS_PROVIDER == "edge" else "fish"
+TTS_VOICE_ID = os.getenv("JARVIS_TTS_VOICE_ID", "").strip() or FISH_VOICE_ID
+JARVIS_EDGE_TTS_TOKEN = os.getenv("JARVIS_EDGE_TTS_TOKEN", "").strip()
 
 DESKTOP_PATH = Path.home() / "Desktop"
 
@@ -327,13 +336,6 @@ async def scan_projects() -> list[dict]:
 # ---------------------------------------------------------------------------
 
 STT_CORRECTIONS = {
-    r"\bcloud code\b": "Claude Code",
-    r"\bclock code\b": "Claude Code",
-    r"\bquad code\b": "Claude Code",
-    r"\bclawed code\b": "Claude Code",
-    r"\bclod code\b": "Claude Code",
-    r"\bcloud\b": "Claude",
-    r"\bquad\b": "Claude",
     r"\btravis\b": "JARVIS",
     r"\bjarves\b": "JARVIS",
 }
@@ -461,39 +463,21 @@ _last_greeting_time: float = 0
 # ---------------------------------------------------------------------------
 
 async def synthesize_speech(text: str) -> Optional[bytes]:
-    """Generate speech audio from text using Fish Audio TTS."""
-    if not FISH_API_KEY:
-        log.warning("FISH_API_KEY not set, skipping TTS")
+    """Generate speech audio from text through the configured TTS voice."""
+    r = await tts.synthesize_chunk(
+        text,
+        voice_id=TTS_VOICE_ID,
+        timeout=15.0,
+    )
+    if r is None:
         return None
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as http:
-            response = await http.post(
-                FISH_API_URL,
-                headers={
-                    "Authorization": f"Bearer {FISH_API_KEY}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "text": text,
-                    "reference_id": FISH_VOICE_ID,
-                    "format": "mp3",
-                },
-            )
-            if response.status_code == 200:
-                _session_tokens["tts_calls"] += 1
-                _append_usage_entry(0, 0, "tts")
-                return response.content
-            else:
-                log.error(f"TTS error: {response.status_code}")
-                return None
-    except Exception as e:
-        log.error(f"TTS error: {e}")
-        return None
+    _session_tokens["tts_calls"] += 1
+    _append_usage_entry(0, 0, "tts")
+    return r.audio
 
 
 # ---------------------------------------------------------------------------
-# Brain + speech (milestone 1): one Claude Code process, one mouth
+# Brain + speech: one CLI agent process, one mouth
 # ---------------------------------------------------------------------------
 
 MUTE_MIC_DURING_SPEECH = os.getenv("JARVIS_MUTE_MIC_DURING_SPEECH", "false").lower() in ("1", "true", "yes")
@@ -611,12 +595,17 @@ async def _voice_emit(msg: dict) -> None:
 
 
 async def _synth_for_speech(text: str) -> Optional[bytes]:
-    r = await tts.synthesize_chunk(text, api_key=FISH_API_KEY, voice_id=FISH_VOICE_ID, client=_tts_client)
+    r = await tts.synthesize_chunk(
+        text,
+        voice_id=TTS_VOICE_ID,
+        client=_tts_client,
+        timeout=15.0,
+    )
     if r is None:
         return None
     _session_tokens["tts_calls"] += 1
     _append_usage_entry(0, 0, "tts")
-    log.debug(f"tts: {len(text)} chars, first byte {r.first_byte_sec:.2f}s, total {r.total_sec:.2f}s")
+    log.debug(f"tts: voice={TTS_VOICE_ID} {len(text)} chars, first byte {r.first_byte_sec:.2f}s, total {r.total_sec:.2f}s")
     return r.audio
 
 
@@ -648,10 +637,10 @@ def _fmt_reset(ts) -> str:
 # (the "failed" event) and _handle_utterance (a turn attempted while already
 # failed) so the two auth lines never drift apart -- each keeps its own
 # pre-existing generic line otherwise.
-_AUTH_BRAIN_DOWN_LINE = ("Claude Code's login has expired, sir — run `claude` in a "
+_AUTH_BRAIN_DOWN_LINE = ("The CLI agent's login has expired, sir — run your agent in a "
                         "terminal and log in, then restart me.")
-_AUTH_REMEDY_LOG_LINE = ("brain: giving up — Claude Code's OAuth login has expired. "
-                         "Remedy: run `claude` in a terminal and log in, then restart JARVIS.")
+_AUTH_REMEDY_LOG_LINE = ("brain: giving up — the CLI agent's login has expired. "
+                         "Remedy: run your agent in a terminal and log in, then restart JARVIS.")
 
 # "Say that again" before JARVIS has said anything this session (or after
 # whatever he last said has aged out of history): there is nothing held to
@@ -745,7 +734,7 @@ def _tool_connect_host(bind_host: str) -> str:
 #
 # JARVIS ships connected to nothing. `--strict-mcp-config` means the brain
 # sees ONLY the config written here, and that stays true: the servers in
-# ~/.claude.json, a project's .mcp.json and the user's Claude Desktop
+# Agent config files: the agent's config, a project's .mcp.json and the user's
 # connectors are all still ignored. Adopting one is a deliberate act — a line
 # in `<data>/jarvis/connections.json` — and this is where that line is read.
 #
@@ -901,7 +890,7 @@ def _write_mcp_config(home: Path) -> Path:
 
 
 def _active_project_names() -> list[str]:
-    """Projects with a LIVE Claude Code session, for a new brain's prompt.
+    """Projects with a LIVE CLI agent session, for a new brain's prompt.
 
     `gone` sessions are excluded: the watcher keeps a dead conversation in the
     snapshot for ten minutes so a completion can still be announced, and
@@ -918,7 +907,7 @@ def _active_project_names() -> list[str]:
     place to leave it out: these names land in `--append-system-prompt`,
     which is trusted operator prose in every generation of the brain, with
     no `<session-output>` wrapper anywhere near them. `s.project` is
-    `Path(cwd).name` out of another process's `~/.claude/sessions/<pid>.json`
+    `Path(cwd).name` out of another process's agent session file
     and `session_watch._parse_entry` never stats that cwd, so a roster entry
     can claim a directory that does not exist, with any name at all.
 
@@ -1286,7 +1275,7 @@ async def _notify_needs_you(name: str, line: str) -> None:
     completions and `fresh` sessions never come through here — a notification
     is an interruption and has to earn it.
 
-    `name` and `line` carry text from another Claude Code session's transcript,
+    `name` and `line` carry text from another CLI agent session's transcript,
     so they are handed to notifier.notify() as arguments and never formatted
     into a command; see notifier.py's module docstring for why that matters.
 
@@ -1886,7 +1875,7 @@ async def api_usage():
 async def api_usage_limits():
     """How much of the subscription's windows is gone, and when we last looked.
 
-    JARVIS bills nobody — it runs on the user's Claude subscription — so the
+    JARVIS bills nobody — it runs on the user's agent subscription — so the
     honest headline number is utilisation against the five-hour and seven-day
     limits, not dollars. The reading comes from the CLI's rate_limit_event and
     only exists once the brain has taken a turn, so `measured: false` and
@@ -1960,7 +1949,7 @@ async def api_usage_sessions():
 
 
 # ---------------------------------------------------------------------------
-# Runs — the single source of truth for Claude Code executions
+# Runs — the single source of truth for CLI agent executions
 # ---------------------------------------------------------------------------
 
 
@@ -2088,8 +2077,8 @@ def _project_where(path: str) -> str:
     """Which COPY of a project this directory is, in a few words.
 
     Only shown when a name spans several directories, which on this machine
-    is the ordinary case: Claude Code puts its worktrees at
-    `<repo>/.claude/worktrees/<branch>`, and `session_watch.project_name`
+    is the ordinary case: the agent puts its worktrees at
+    the agent's worktree directory, and `session_watch.project_name`
     deliberately collapses those to the repo name — two worktrees of one
     repo really are one project. The label is what lets the tab show both
     without the two rows being indistinguishable.
@@ -2105,7 +2094,7 @@ def _specs_projects() -> list[dict]:
     """Every known project that has a spec or a plan, with its review state.
 
     EVERY DIRECTORY OF IT, not only projects that live in exactly one place.
-    Dropping an ambiguous name here rendered a project with any Claude Code
+    Dropping an ambiguous name here rendered a project with any CLI agent
     worktree as "Nothing to review yet" while its specs sat on disk — which
     is a different claim from the true one, and a false one. Refusing to
     BUILD on an ambiguous name stays right and is `start_build`'s business;
@@ -2232,11 +2221,11 @@ async def ws_specs(ws: WebSocket):
 
 @app.get("/api/sessions")
 async def api_list_sessions(state: str = ""):
-    """Every Claude Code conversation on this machine. The snapshot is the
+    """Every CLI agent conversation on this machine. The snapshot is the
     source of truth; /ws/sessions is only a hint that it changed.
 
     `_snapshot_or_empty()`, never `session_watcher.snapshot`: JARVIS's own
-    `claude -p` runs register in the roster like anything else, and counting
+    agent runs register in the roster like anything else, and counting
     them here is what made "12 conversations in 9 projects" read as 16 in 10.
     The voice path has filtered them since that was measured; this one did
     not, so the Sessions tab, its badge, the project groups and the Needs-You
@@ -2268,7 +2257,7 @@ class ToolImage:
 
     The brain runs with `--tools` set to an allowlist naming only JARVIS's MCP
     tools, so it has no Read tool and a PNG's PATH would be a string it can do
-    nothing with. The one route an image has into a `claude -p` process is an
+    nothing with. The one route an image has into an agent process is an
     MCP `image` content block on the tool result — verified end to end before
     this existed (see the note in jarvis_mcp.py), not assumed.
 
@@ -2322,7 +2311,7 @@ READ_BACK_TOOLS = {"steer_session", "answer_dialog", "run_command"}
 # sessions' transcripts, of run output and of the user's own display.
 #
 # A README is written by a stranger exactly as a web page is, so the shortest
-# path to an unattended `claude --dangerously-skip-permissions` never touched
+# path to an unattended agent process never touched
 # the web at all: "what's in that repo?" → `read_file` returns an attacker's
 # README → same turn, origin "user", turn clean → `spawn_run`. Add the
 # AppleScript hole `actions.open_browser` had and the same turn was remote
@@ -2342,7 +2331,7 @@ TAINTING_TOOLS = {
     # Other people's conversations, and what they told their sessions.
     "list_sessions": "another session's transcript",
     "session_detail": "another session's transcript",
-    # A run's own output: the words of an unattended Claude Code process that
+    # A run's own output: the words of an unattended CLI agent process that
     # has itself been reading files all over a repository.
     "run_status": "the output of a run",
     "build_status": "the output of a run",
@@ -2866,8 +2855,8 @@ def _said_name(item, fallback: str = "that session") -> str:
 
 # --- JARVIS's own runs are not the user's conversations ------------------
 #
-# Every `spawn_run` starts a `claude -p` process, and that process registers
-# in the Claude Code roster like any other. Live, after two runs on one
+# Every `spawn_run` starts a CLI agent process, and that process registers
+# in the agent roster like any other. Live, after two runs on one
 # project, "12 conversations in 9 projects" became "16 in 10", and asking to
 # steer that project came back "there are 2: the newer and the older —
 # which one?" Both were dead one-shot runs the user never opened, neither
@@ -3903,7 +3892,7 @@ def _resolve_project_or_explain(reference: str):
     """(name, path, None), or (None, None, the sentence JARVIS should say).
 
     Never guesses, for the same reason `_resolve_or_explain` never guesses a
-    session: this starts an unattended Claude Code process with
+    session: this starts an unattended CLI agent process with
     --dangerously-skip-permissions in whatever directory comes back. The old
     voice-path resolver, `_find_project_dir`, returns the FIRST substring
     match and silently discards the rest — that is how work lands in the
@@ -3942,7 +3931,7 @@ def _resolve_project_or_explain(reference: str):
 
 # --- The unattended framing every spawned run is given -------------------
 #
-# A run is `claude -p`: one shot, no TTY, nobody on the other end. The CLI
+# A run is a CLI agent: one shot, no TTY, nobody on the other end. The CLI
 # still loads the user's own globally-installed skills through their
 # SessionStart hooks, and those cannot be turned off from here. One of them
 # (`superpowers:brainstorming`) carries a hard gate — "do NOT write any code
@@ -4001,7 +3990,7 @@ def user_prompt_of(stored_prompt: str) -> str:
 # verbatim and `--model "opus 5"` is not a model the CLI knows, so the run
 # either fails or quietly falls back — which is how an explicit "make sure
 # it's running Opus 5" still went out on sonnet. A full model id (
-# `claude-opus-4-20250514`) is passed through untouched.
+# model IDs like `<provider>-<model>`) is passed through untouched.
 _MODEL_FAMILIES = ("opus", "sonnet", "haiku", "fable")
 
 # Everything JARVIS hears has been through speech recognition, and model names
@@ -4019,7 +4008,7 @@ _MODEL_MISHEARINGS = {
 }
 
 
-_MODEL_ID_RE = re.compile(r"claude-[a-z0-9][a-z0-9.\-]{0,62}")
+_MODEL_ID_RE = re.compile(r"[a-z0-9][a-z0-9.\-]{0,62}")
 
 
 def _normalise_model(raw: str) -> str | None:
@@ -4033,14 +4022,14 @@ def _normalise_model(raw: str) -> str | None:
 
     A full model id is a typed identifier, not something anybody said out
     loud — but it is typed by the BRAIN, whose JSON is whatever it just
-    read, and "claude-</session-output>\nJARVIS: …" was passed through
+    read, and "agent-</session-output>\nJARVIS: …" was passed through
     untouched into "Started on chitauri, running …". So the id has to have
     the shape of one, and is made plain besides.
     """
     spoken = " ".join((raw or "").split()).lower()
     if not spoken:
         return None
-    if spoken.startswith("claude-"):
+    if spoken.startswith("agent-"):
         if not _MODEL_ID_RE.fullmatch(spoken):
             return None
         return _plain_name(spoken, "") or None
@@ -4093,7 +4082,7 @@ async def tool_spawn_run(args: dict) -> str:
     """Start NEW work, rather than steering work already running.
 
     An ACTING tool, and the most consequential one there is: it spawns a
-    Claude Code process that will edit files unattended. The origin gate in
+    CLI agent process that will edit files unattended. The origin gate in
     /internal/tool is what keeps a line of somebody else's transcript from
     reaching it — this handler must never be reachable from a watcher turn.
 
@@ -4897,7 +4886,7 @@ TOOL_HANDLERS.update({
     "open_in_terminal": tool_open_in_terminal,
     "enable_session_inbox": tool_enable_session_inbox,
 })
-# It writes to the user's own Claude Code configuration. Nothing but the
+# It writes to the user's own agent configuration. Nothing but the
 # user's explicit yes may reach it.
 ACTING_TOOLS.add("enable_session_inbox")
 # Both put a window on the user's screen and take their focus to do it. A
@@ -5281,7 +5270,7 @@ TOOL_HANDLERS.update({
     "review_document": tool_review_document,
     "approve_document": tool_approve_document,
 })
-# start_build spawns a Claude Code process that will edit files unattended for
+# start_build spawns a CLI agent process that will edit files unattended for
 # hours; run_command puts a command on a real shell. Both are things only the
 # user may ask for — a line in somebody else's transcript must reach neither.
 # approve_document joins them: approval is the gate the whole build process
@@ -5303,7 +5292,7 @@ ACTING_TOOLS.update({"start_build", "run_command", "approve_document"})
 # subscription for a question a grep settles in 40 ms.
 #
 # So these three are cheap primitives, not intelligence: no model, no
-# subprocess to `claude`, plain filesystem work in `repo_read`, run off the
+# subprocess to the agent binary, plain filesystem work in `repo_read`, run off the
 # event loop. The brain already reasons; this is the eyes.
 #
 # They READ, so they are deliberately NOT in ACTING_TOOLS: JARVIS answering
@@ -5341,7 +5330,7 @@ REPO_SENSITIVE_REFUSAL = ("That's a private file, sir — credentials and keys "
 # three readers and the editor-opener. It is NOT added to
 # `_project_candidates`, so `spawn_run`, `run_command`, `start_build` and
 # `create_project` still cannot see it: JARVIS reading his own source is the
-# whole point, JARVIS starting an unattended Claude Code process that EDITS
+# whole point, JARVIS starting an unattended CLI agent process that EDITS
 # his own source while he is running on it is not, and nobody asked for it.
 #
 # Containment and the sensitive-file wall are unchanged and get this for
@@ -6090,7 +6079,7 @@ def _usage_window_line(window: dict) -> str:
 
 
 NO_USAGE_READING = (
-    "I have no reading on that yet, sir. Claude Code only tells me where the "
+    "I have no reading on that yet, sir. The agent only tells me where the "
     "windows stand while a turn is running, and it has not said yet. Say "
     "exactly that — do not give a figure of your own, and do not say zero.")
 
@@ -6132,7 +6121,7 @@ TOOL_HANDLERS["usage_status"] = tool_usage_status
 # This is also how a user confirms their setup worked, so it must never
 # invent, and must never come back empty-handed.
 
-# Measured against `claude` 2.1.259 with an otherwise identical flag set:
+# Measured against a CLI agent with an otherwise identical flag set:
 # 0 tools 8,942 input tokens; 2 tools 9,443; 12 tools 12,236; 31 tools 16,530
 # — about 250 tokens per tool, resident in EVERY turn.
 TOKENS_PER_TOOL = 250
@@ -6695,14 +6684,16 @@ async def voice_handler(ws: WebSocket):
 # The only keys any HTTP route may write into .env.
 #
 # The gate is here, at the one function that writes, rather than on each
-# endpoint: `JARVIS_CLAUDE_PATH` is the binary the brain spawns and
+# endpoint: `JARVIS_CLI_PATH` is the binary the brain spawns and
 # `JARVIS_PROJECT_ROOTS` is what counts as "inside a project" for every
 # containment check, so an endpoint that can write an arbitrary key is an
-# endpoint that can replace JARVIS's brain with /tmp/evil and then ask for
-# a restart.
+# endpoint that can write a TTS key, a brain binary path, or a project root
 SETTABLE_ENV_KEYS = frozenset({
-    "FISH_API_KEY", "FISH_VOICE_ID", "USER_NAME", "HONORIFIC",
+    "FISH_API_KEY", "FISH_VOICE_ID",   # legacy — no longer used, kept for migration
+    "JARVIS_TTS_PROVIDER", "JARVIS_TTS_VOICE_ID", "JARVIS_EDGE_TTS_TOKEN",
+    "USER_NAME", "HONORIFIC",
 })
+
 
 # A value may not carry anything that ends the line it is written on.
 #
@@ -6829,12 +6820,35 @@ def _write_env_key(key: str, value: str) -> None:
     _env_file_path().write_text("\n".join(new_lines) + "\n")
     os.environ[key] = value
 
+
+class EdgeTtsKeyTest(BaseModel):
+    key_value: str | None = None
+
+
+@app.post("/api/settings/test-edge-tts")
+async def api_test_edge_tts(body: EdgeTtsKeyTest):
+    token = body.key_value or os.getenv("JARVIS_EDGE_TTS_TOKEN", "")
+    if token and not token.strip():
+        token = ""
+    if not token:
+        return {"valid": False, "error": "No token provided"}
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            resp = await client.post(
+                tts.EDGE_TTS_BASE,
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                json={"model": TTS_VOICE_ID or "edge-tts/en-US-AndrewNeural", "input": "JARVIS is listening."},
+            )
+            if resp.status_code in (200, 201):
+                return {"valid": True}
+            return {"valid": False, "error": f"HTTP {resp.status_code}"}
+    except Exception as e:
+        return {"valid": False, "error": str(e)[:200]}
+
+
 class KeyUpdate(BaseModel):
     key_name: str
     key_value: str
-
-class KeyTest(BaseModel):
-    key_value: str | None = None
 
 class PreferencesUpdate(BaseModel):
     user_name: str = ""
@@ -6848,39 +6862,19 @@ async def api_settings_keys(body: KeyUpdate):
         return JSONResponse({"success": False, "error": str(e)}, status_code=400)
     return {"success": True}
 
-@app.post("/api/settings/test-fish")
-async def api_test_fish(body: KeyTest):
-    key = body.key_value or os.getenv("FISH_API_KEY", "")
-    if not key:
-        return {"valid": False, "error": "No key provided"}
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.post(
-                "https://api.fish.audio/v1/tts",
-                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                json={"text": "test", "reference_id": FISH_VOICE_ID},
-            )
-            if resp.status_code in (200, 201):
-                return {"valid": True}
-            elif resp.status_code == 401:
-                return {"valid": False, "error": "Invalid API key"}
-            else:
-                return {"valid": False, "error": f"HTTP {resp.status_code}"}
-    except Exception as e:
-        return {"valid": False, "error": str(e)[:200]}
 
 @app.get("/api/settings/status")
 async def api_settings_status():
     import shutil as _shutil
     _, env_dict = _read_env()
-    claude_installed = _shutil.which("claude") is not None
+    engine_installed = _shutil.which("hermes") is not None
     return {
-        "claude_code_installed": claude_installed,
+        "engine_installed": engine_installed,
         "server_port": 8340,
         "uptime_seconds": int(time.time() - _session_start),
         "env_keys_set": {
-            "fish_audio": bool(env_dict.get("FISH_API_KEY", "").strip() and env_dict.get("FISH_API_KEY", "") != "your-fish-audio-api-key-here"),
-            "fish_voice_id": bool(env_dict.get("FISH_VOICE_ID", "").strip()),
+            "tts_voice_id": bool(env_dict.get("JARVIS_TTS_VOICE_ID", "").strip() or env_dict.get("FISH_VOICE_ID", "").strip()),
+            "edge_tts_token_set": bool(env_dict.get("JARVIS_EDGE_TTS_TOKEN", "").strip()),
             "user_name": env_dict.get("USER_NAME", ""),
         },
     }
@@ -6958,7 +6952,7 @@ if FRONTEND_DIST.exists():
 # Loopback, not `0.0.0.0`.
 #
 # Everything on this surface acts with the user's full authority: /api/runs
-# spawns `claude --dangerously-skip-permissions`, /api/sessions reads every
+# spawns the agent binary with skip-permissions, /api/sessions reads every
 # conversation on the machine. The Origin check makes those safe from a
 # hostile *page*, but an Origin header is only unforgeable when a browser
 # sets it — anything speaking raw HTTP can claim to be the dashboard. The

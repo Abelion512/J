@@ -1,0 +1,4 @@
+{"type": "system", "subtype": "init", "model": "hermes-aux", "session_id": "20261010_205433_3580df", "timestamp": 1791640473731}
+{"type": "text", "text": "Echo: ", "timestamp": 1791640475000}
+{"type": "text", "text": "OK", "timestamp": 1791640475100}
+{"type": "result", "session_id": "20261010_205433_3580df", "exit_code": 0, "text": "Echo: OK", "tokens": {"input": 12, "output": 3, "total": 15, "cache_read": 900, "cache_write": 100}, "duration_ms": 420, "timestamp": 1791640475400}

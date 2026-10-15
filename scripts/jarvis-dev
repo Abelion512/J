@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Buka Terminal biasa agar bisa focus jika perlu — aman jika mac, no-op di linux
+osascript 2>/dev/null <<'APPLESCRIPT' || true
+tell application "Terminal"
+    activate
+end tell
+APPLESCRIPT
+
+if ! pgrep -f "server\\.py.*--host 127\\.0\\.0\\.1" >/dev/null; then
+  ( cd "$REPO"
+    export JARVIS_BRAINENGINE=hermes
+    nohup ./.venv2/bin/python server.py --host 127.0.0.1 >data/server.log 2>&1 &
+    disown
+    echo "[jarvis-dev] server.py pid $!"
+  )
+fi
+
+if ! pgrep -af 'node.*vite' >/dev/null; then
+  ( cd "$REPO/frontend"
+    nohup npm run dev >node_modules/.vite-dev.log 2>&1 &
+    disown
+    echo "[jarvis-dev] vite pid $!"
+    sleep 4
+  )
+fi
+
+sleep 3
+for opener in xdg-open open; do
+  if command -v "$opener" >/dev/null 2>&1; then
+    "$opener" "http://localhost:5173" >/dev/null 2>&1 || true
+    break
+  fi
+done
+
+echo "[jarvis-dev] selesai — server https://127.0.0.1:8340, frontend http://localhost:5173"
+echo "[jarvis-dev] stop: pkill -f 'server.py.*--host' && pkill -f 'vite'"

@@ -1,10 +1,10 @@
 """
-brain.py — JARVIS's brain: one long-lived `claude -p` process on the user's
-Claude subscription, fed over stdin as stream-json.
+brain.py — JARVIS's brain: one long-lived CLI agent process (Claude Code or Hermes)
+on the user's subscription, fed over stdin as stream-json.
 
-No Anthropic API. Lean flags (no user hooks, no user MCP servers, coding tools
-disallowed) keep a turn at ~13k context tokens with sub-second first tokens
-once warm. Every state transition is observable through on_state().
+No Anthropic API key. Lean flags keep a turn at ~13k context tokens with
+sub-second first tokens once warm. Every state transition is observable
+through on_state().
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 import claude_env
+import hermes_protocol
 import usage_store
 
 log = logging.getLogger("jarvis.brain")
@@ -284,6 +285,18 @@ DeltaCallback = Callable[[str], None]
 StateCallback = Callable[[str, dict], "Awaitable[None] | None"]
 
 
+def hermes_env() -> dict[str, str]:
+    """The environment a Hermes child gets — the SAME scrub a CLI agent gets.
+
+    claude_env.child_env() strips every ANTHROPIC_* / CLAUDE_CODE_* variable
+    for one reason: the CLI silently prefers an inherited key over the login.
+    Hermes reads its credentials from ~/.hermes and its own providers, but a
+    stray ANTHROPIC_BASE_URL in the server's environment is the same
+    redirect-by-environment hazard either way, so the probe below keeps the
+    child identical to what any CLI agent child would get."""
+    return claude_env.child_env()
+
+
 @dataclass
 class BrainConfig:
     home: Path
@@ -303,6 +316,12 @@ class BrainConfig:
     # by server.py's `declared_connections`. Empty on the ordinary install.
     connections: list[str] = field(default_factory=list)
     extra_args: list[str] = field(default_factory=list)
+    # The brain's engine: "hermes" (default) or "claude". Hermes changes HOW
+    # the process is driven — one process per QUERY instead of one per
+    # CONVERSATION, so _Turn spawns per turn and carries --resume forward —
+    # not what the brain SAYS.
+    engine: str = hermes_protocol.CLAUDE_ENGINE
+    engine_path: Optional[str] = None   # the hermes binary, when engine="hermes"
 
     @classmethod
     def from_env(cls, home: Path) -> "BrainConfig":
@@ -314,6 +333,13 @@ class BrainConfig:
             turn_timeout=float(os.getenv("JARVIS_BRAIN_TURN_TIMEOUT", "90")),
             context_budget=int(os.getenv("JARVIS_BRAIN_CONTEXT_BUDGET", "120000")),
             user_name=os.getenv("USER_NAME", ""),
+            # Which binary brain.command() names: the claude CLI or the hermes
+            # one. None means "the engine's own lookup" — hermes has a wider
+            # search than shutil.which alone (see engine_executable).
+            engine=hermes_protocol.engine_from_env(),
+            engine_path=(hermes_protocol.engine_executable()
+                          if hermes_protocol.engine_from_env()
+                          == hermes_protocol.HERMES_ENGINE else None),
         )
 
 
@@ -413,6 +439,11 @@ class Brain:
         self._state_cbs: list[StateCallback] = []
         self.session_id: Optional[str] = None
         self.model_in_use: Optional[str] = None
+        # The Hermes session id to --resume on the NEXT turn. Set out of each
+        # turn's own init event; None means "fresh" — a first turn, or the
+        # deliberate blank slate after a rotate(). Nothing claude-side reads
+        # this: it is exclusively the hermes branch of command().
+        self._hermes_session: Optional[str] = None
         self.context_tokens = 0
         # What the CLI actually started, straight out of its init event, and
         # rebuilt for every generation. Measured against `claude` 2.1.259: a
@@ -449,6 +480,11 @@ class Brain:
         # when the Brain is built, and a snapshot read a moment later is worth
         # more than an empty one read too early.
         self.active_projects: Callable[[], list[str]] = lambda: []
+        # The Hermes engine per turn events list: a _hermes_turn collects
+        # them, reads the NEXT turn's resume id off them, and hands the
+        # _hermes_turn reader something to build the wrap array on. Claude-
+        # engine calls never fill it.
+        self._hermes_events: list[dict] = []
 
     # ── observation ────────────────────────────────────────────────────
     def on_state(self, cb: StateCallback) -> None:
@@ -465,6 +501,10 @@ class Brain:
 
     @property
     def running(self) -> bool:
+        if self.config.engine == hermes_protocol.HERMES_ENGINE:
+            # No parked process: "running" is the brain not being failed or
+            # stopped. The turn's own child lives and dies inside the turn.
+            return not self._failed and not self._stopping
         return self._proc is not None and self._proc.returncode is None
 
     @property
@@ -742,6 +782,15 @@ class Brain:
 
     def command(self) -> list[str]:
         c = self.config
+        if isinstance(c, BrainConfig) and c.engine == hermes_protocol.HERMES_ENGINE:
+            # One Hermes process per TURN, resumed forward. There is no
+            # long-lived stdin process to keep — see hermes_protocol's docstring,
+            # and _turn_locked below for what changes with it.
+            return hermes_protocol.brain_command(
+                c.engine_path or hermes_protocol.engine_executable()
+                or hermes_protocol.DEFAULT_HERMES_PATH,
+                model=c.model, resume_session=self._hermes_session,
+                working_dir=str(c.home), effort=c.effort)
         cmd = shlex.split(self._claude) + [
             "-p", "--input-format", "stream-json", "--output-format", "stream-json",
             "--verbose", "--include-partial-messages",
@@ -800,6 +849,38 @@ class Brain:
         """
         self.config.home.mkdir(parents=True, exist_ok=True)
         self._ready = False
+        if self.config.engine == hermes_protocol.HERMES_ENGINE:
+            # No long-lived child to hold: the "spawn" is just a warm-up turn,
+            # which _hermes_turn runs end-to-end (spawn → query → terminal
+            # event → reap). Its session id becomes the one every future turn
+            # resumes, so the warm-up is not thrown away — it IS generation 1.
+            self.generation += 1
+            warm = await self._hermes_turn(
+                WARMUP_TEXT, "system", None, timeout=self.config.warmup_timeout,
+                warmup=True)
+            ok = warm.stop_reason == "result" and not self._stopping
+            if not ok:
+                why = "stopping" if self._stopping else warm.stop_reason
+                if warm.error:
+                    why = f"{why}: {warm.error}"
+                log.error(f"brain: warm-up failed ({why})")
+                # An auth-shaped Hermes failure (its own `error` text) is as
+                # permanent as claude's expired OAuth — classify it the same
+                # way so the restart budget is not burned on it.
+                fatal = None if rotating else _classify_fatal_failure(warm.error)
+                if fatal and not self._stopping:
+                    self._failed = True
+                    self._failure_reason = fatal
+                    await self._emit("failed", reason=why, failure_reason=fatal)
+                else:
+                    self.generation -= 1
+                return False
+            log.info(f"brain ready: gen={self.generation} "
+                     f"model={self.model_in_use} session={self._hermes_session} "
+                     f"ctx={self.context_tokens}")
+            await self._emit("ready", generation=self.generation,
+                             model=self.model_in_use)
+            return True
         # Never orphan a predecessor: detach it first so its exit schedules
         # nothing. A rotation has already detached its own, and kept it.
         self._detach_and_kill(self._proc)
@@ -817,7 +898,7 @@ class Brain:
             )
         except OSError as e:  # includes FileNotFoundError / PermissionError
             self.generation -= 1
-            log.error(f"brain: cannot start {self._claude!r}: {e}")
+            log.error(f"brain: cannot start the agent: {e}")
             self._proc = None
             if rotating:
                 return False      # the caller still has a brain that works
@@ -859,6 +940,142 @@ class Brain:
                  f"session={self.session_id} ctx={self.context_tokens}")
         await self._emit("ready", generation=self.generation, model=self.model_in_use)
         return True
+
+    # ── hermes engine ───────────────────────────────────────────────
+    # JARVIS_BRAIN_ENGINE=hermes runs Nous Research's `hermes` CLI where the
+    # claude CLI stood. The process model differs at the root: hermes is one
+    # process per QUERY (`--query-file - --oneshot`), not one long-lived
+    # stdin process — so `self._proc` stays EMPTY on this engine and every
+    # turn spawns its own child, resuming the agent session with
+    # --resume <id> (self._hermes_session). `ready` means "the last turn
+    # completed and the next can go", not "a live child is parked".
+    # Events arrive in Hermes' stream-json vocabulary and are translated by
+    # hermes_protocol.event_to_claude before _handle sees them, so every
+    # listener above this class stays engine-agnostic.
+    async def _hermes_turn(self, text, origin, on_delta, timeout, warmup: bool = False,
+                           on_tool=None) -> TurnResult:
+        """The body of one turn under the hermes engine.
+
+        Returns the same TurnResult shape as a claude turn — same
+        stop_reason vocabulary, same _Turn bookkeeping — which is what lets
+        server.py, speech.py and every listener stay engine-agnostic.
+        """
+        cfg = self.config
+        executable = cfg.engine_path or hermes_protocol.engine_executable()
+        if not executable:
+            self._failed = True
+            self._failure_reason = "no hermes binary"
+            await self._emit("failed", reason="no hermes executable found")
+            return TurnResult(origin, "", "died")
+        t = _Turn(origin, on_delta, None)     # no long-lived proc under hermes
+        t.on_tool = on_tool
+        self._inflight = t
+        try:
+            resume = self._hermes_session
+            cmd = hermes_protocol.brain_command(
+                executable, model=cfg.model, resume_session=resume,
+                working_dir=str(cfg.home), effort=cfg.effort)
+            # claude got --append-system-prompt; hermes has no equivalent on
+            # the one-shot path, so the launch prompt rides as the FIRST
+            # turn's opening (wrapped — see server._wrap_untrusted for why
+            # operator prose is kept out of what the model reads as its own
+            # directives when it is not, in fact, one). Resumed turns carry
+            # the session's own memory forward and get no re-paste.
+            query = ((f"[system note — hang on to this for the session]\n"
+                      f"{self.launch_prompt()}\n\n{text}")
+                     if not resume else text)
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    cwd=str(cfg.home),
+                    env=hermes_env(),
+                    limit=claude_env.STREAM_LINE_LIMIT,
+                )
+            except OSError as e:  # the binary is gone, unwrapped, not executable
+                log.error(f"brain: cannot start hermes {executable!r}: {e}")
+                return TurnResult(origin, "", "died",
+                                  error=f"could not start hermes: {e}")
+            t.proc = proc
+            reader = asyncio.create_task(self._read_hermes(proc, t))
+            self._reader = reader
+            stderr_task = asyncio.create_task(self._drain_stderr(proc))
+            self._stderr_task = stderr_task
+            try:
+                assert proc.stdin is not None
+                proc.stdin.write((query + "\n").encode())
+                await proc.stdin.drain()
+                proc.stdin.close()
+                await asyncio.wait_for(t.done.wait(), timeout)
+            except asyncio.TimeoutError:
+                t.finish("timeout")
+                log.error(f"brain: hermes turn exceeded {timeout}s; killing")
+            except (BrokenPipeError, ConnectionResetError, OSError) as e:
+                t.finish("died")
+                log.error(f"brain: hermes stdin write failed: {e}")
+            finally:
+                if proc.returncode is None:
+                    self._kill(proc)
+                self._reader = None
+                self._stderr_task = None
+                for task in (reader, stderr_task):
+                    if task and not task.done():
+                        task.cancel()
+                        try:
+                            await task
+                        except (asyncio.CancelledError, asyncio.TimeoutError):
+                            pass
+                        except Exception as e:
+                            log.warning(f"brain: hermes task ended with {e}")
+            if t.stop_reason == "result":
+                # The session id to resume on the NEXT turn: off the events
+                # just collected (hermes' one-shot names the agent session on
+                # every event; init carries the first one).
+                self._hermes_session = hermes_protocol.last_session_id(
+                    self._hermes_events) or self._hermes_session
+                self._ready = True
+                self.context_tokens = t.context_tokens()
+                if warmup:
+                    self.baseline_tokens = self.context_tokens
+        finally:
+            if self._inflight is t:
+                self._note_generation_taint()
+                self._inflight = None
+        return t.result(self.rate_limit)
+
+    async def _read_hermes(self, proc, t: "_Turn") -> None:
+        """The stdout reader for the hermes engine, in the claude-side shape.
+
+        Every line goes through event_to_claude and then into the SAME
+        `_handle` the claude engine's reader runs, so everything JARVIS
+        already knows about turns — rate-limit bookkeeping, untrusted tool
+        naming, result verdicts — works here without a second copy.
+        """
+        self._hermes_events = []
+        assert proc.stdout is not None
+        try:
+            while True:
+                try:
+                    raw = await proc.stdout.readline()
+                except ValueError as e:
+                    log.warning(f"brain: skipping oversized stdout line ({e})")
+                    continue
+                if not raw:
+                    break
+                try:
+                    ev = json.loads(raw.decode(errors="replace"))
+                except ValueError:
+                    continue
+                claude_ev = hermes_protocol.event_to_claude(ev)
+                self._hermes_events.append(claude_ev)
+                try:
+                    self._handle(claude_ev, proc)
+                except Exception as e:
+                    log.warning(f"brain: bad hermes event ignored: {e}")
+        finally:
+            await self._on_exit(proc)
 
     async def stop(self) -> None:
         self._stopping = True
@@ -945,6 +1162,17 @@ class Brain:
             if self._stopping or self._failed or not self.ready:
                 log.info("rotation skipped: the brain is not serving")
                 return False
+            if self.config.engine == hermes_protocol.HERMES_ENGINE:
+                # Under hermes a "new generation" IS a fresh agent session:
+                # drop the resume id, bump the counter, and let the next turn
+                # take the handover as its launch prompt. No process to swap —
+                # the previous turn's child was reaped the moment it finished.
+                self._hermes_session = None
+                self.generation += 1
+                self._rotation_pending = False
+                self._turns_since_pending = 0
+                await self._emit("rotated", generation=self.generation)
+                return True
             old, old_reader, old_stderr = self._proc, self._reader, self._stderr_task
             old_gen, old_handover = self.generation, self._handover
             old_gen_taint = self._generation_untrusted
@@ -1012,6 +1240,11 @@ class Brain:
     async def _turn_locked(self, text, origin, on_delta, timeout,
                            warmup: bool = False, on_tool=None) -> TurnResult:
         """The body of a turn. The caller holds the turn lock."""
+        if self.config.engine == hermes_protocol.HERMES_ENGINE:
+            if self._failed:
+                return TurnResult(origin, "", "not_running")
+            return await self._hermes_turn(text, origin, on_delta, timeout, warmup,
+                                           on_tool=on_tool)
         proc = self._proc
         # Only the warm-up runs before `ready`; everything else must wait for
         # it, and must never bind to a process being torn down.
@@ -1100,6 +1333,14 @@ class Brain:
                     ev = json.loads(raw.decode(errors="replace"))
                 except ValueError:
                     continue
+                if (self.config.engine == hermes_protocol.HERMES_ENGINE
+                        and isinstance(ev, dict) and ev.get("type") != "rate_limit_event"):
+                    # Translate the Hermes vocabulary into the claude-shaped
+                    # one before _handle looks at it. rate_limit_event is
+                    # JARVIS's own name for it under BOTH engines; it passes
+                    # through untouched.
+                    ev = hermes_protocol.event_to_claude(ev)
+                    self._hermes_events.append(ev)
                 try:
                     self._handle(ev, proc)
                 except Exception as e:  # one malformed event must not kill the reader
@@ -1108,9 +1349,16 @@ class Brain:
             await self._on_exit(proc)
 
     def _handle(self, ev: dict, proc: asyncio.subprocess.Process) -> None:
-        if proc is not self._proc:
+        # The stale check: "is this MY live child?" — under claude,
+        # self._proc IS that child; under hermes the turn's `_Turn` holds its
+        # own one-shot child and self._proc stays empty. Both end in the same
+        # `t is None → drain and ignore` below.
+        match = (self._inflight.proc is proc) if self._inflight else False
+        if self.config.engine != hermes_protocol.HERMES_ENGINE and proc is not self._proc:
             return  # a stale generation draining its buffer
-        t = self._inflight if (self._inflight and self._inflight.proc is proc) else None
+        t = self._inflight if match else None
+        if t is None and self.config.engine == hermes_protocol.HERMES_ENGINE:
+            return
         kind = ev.get("type")
         if kind == "system" and ev.get("subtype") == "init":
             self.session_id = ev.get("session_id") or self.session_id
