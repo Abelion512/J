@@ -27,9 +27,6 @@ dist/
 .vite/
 frontend/.vite/
 
-# Generated reports and exports (test/e2e artifacts, not source)
-*.pptx
-
 # IDE / System
 .DS_Store
 .vscode/
@@ -51,6 +48,10 @@ AGENTS.md
 
 # Superpowers SDD scratch
 .superpowers/
+
+# Local presentation files (never tracked)
+*.pptx
+*.PPTX
 
 # <!-- orcha:managed:start v2 -->
 # Orcha session summaries — local-only by default. Contains prompt + output
