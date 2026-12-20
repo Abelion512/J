@@ -49,6 +49,10 @@ AGENTS.md
 # Superpowers SDD scratch
 .superpowers/
 
+# Local presentation files (never tracked)
+*.pptx
+*.PPTX
+
 # <!-- orcha:managed:start v2 -->
 # Orcha session summaries — local-only by default. Contains prompt + output
 # excerpts that may include sensitive content. Remove this rule to share
